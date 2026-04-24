@@ -1,0 +1,441 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="UTF-8">
+  <title>Text to Mindmap Generator</title>
+
+  <!-- Load d3 before markmap-view (markmap-view depends on d3) -->
+  <script src="https://unpkg.com/d3@6"></script>
+
+  <!-- markmap styles and scripts -->
+  <link rel="stylesheet" href="https://unpkg.com/markmap-view/dist/style.css">
+  <script src="https://unpkg.com/markmap-lib"></script>
+  <script src="https://unpkg.com/markmap-view"></script>
+
+  <style>
+    body { margin: 0; padding: 20px; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial; }
+    textarea { font-family: monospace; font-size:13px; }
+    /* 右侧思维导图高度增大，适配 16:10 屏幕 */
+    #mindmap { width:100%; height:72vh; border:1px solid #ccc; }
+    .controls { display:flex; gap:8px; align-items:center; margin-top:8px; }
+  </style>
+</head>
+
+<body>
+
+<!-- language switch (UI only) -->
+<div style="position:fixed; right:20px; top:20px; z-index:1000;">
+  <button id="langToggleBtn" type="button" aria-pressed="false">CN</button>
+</div>
+
+<h3 id="mainTitle">表格文本-思维导图生成器</h3>
+
+<div style="display:flex;gap:16px;align-items:flex-start;">
+  <div style="flex: 0 0 40%; min-width:260px;">
+    <h4 id="inputTitle">输入: 表格或Markdown文本</h4>
+    <textarea id="tableInput" style="width:100%;height:38vh;box-sizing:border-box;padding:8px;">Alpha	A	A1	A11
+Alpha	A	A1	A12
+Alpha	A	A2	A21
+Alpha	A	A2	A22
+Alpha	B	B1	B11
+Alpha	B	B1	B12
+Alpha	B	B2	B21
+Alpha	B	B2	B22</textarea>
+
+    <div class="controls">
+      <button id="generateBtn">生成并预览</button>
+      <button id="clearBtn" type="button">清除输入</button>
+
+      <button id="exportToggleBtn" type="button" aria-expanded="false">导出 ▾</button>
+    </div>
+
+    <!-- compact export panel (collapsed by default) -->
+    <div id="exportPanel" style="display:none;margin-top:8px;border-top:1px solid #eee;padding-top:8px;">
+      <div style="display:flex;flex-direction:column;gap:8px;">
+        <div style="display:flex;gap:8px;align-items:center;">
+          <button id="exportBtn" type="button">导出 SVG</button>
+        </div>
+
+        <div style="display:flex;gap:8px;align-items:center;">
+          <button id="exportPngBtn" type="button">导出 PNG (600dpi)</button>
+          <label id="pngBgLabel" style="margin-left:8px;">背景色</label>
+          <label><input type="radio" name="pngBg" value="white" checked> <span id="pngBgWhiteLabel">白色</span></label>
+          <label><input type="radio" name="pngBg" value="transparent"> <span id="pngBgTransparentLabel">透明</span></label>
+        </div>
+
+        <div style="display:flex;gap:8px;align-items:center;">
+          <button id="exportMdBtn" type="button">导出 Markdown</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div style="flex:1;min-width:320px;">
+    <h4 id="previewTitle">思维导图预览</h4>
+    <svg id="mindmap"></svg>
+  </div>
+</div>
+
+<script>
+// Performance: debounce renders and avoid blocking loops
+let renderLock = false;
+let renderDebounceTimer = null;
+function scheduleRender() {
+  if (renderDebounceTimer) clearTimeout(renderDebounceTimer);
+  renderDebounceTimer = setTimeout(() => { renderDebounceTimer = null; renderFromTable(); }, 120);
+}
+
+// convertTableToMarkdown: always auto-detect delimiter (no UI)
+function convertTableToMarkdown(text) {
+  const lines = text.split(/\r?\n/).map(l => l.trim()).filter(l => l);
+  if (!lines.length) return '';
+  // detect delimiter: prefer tab, else comma, else whitespace
+  const hasTab = lines.some(l => l.includes('\t'));
+  const hasComma = lines.some(l => l.includes(','));
+  const delim = hasTab ? '\t' : (hasComma ? ',' : /\s+/);
+
+  const root = { children: new Map() };
+  for (const line of lines) {
+    const parts = typeof delim === 'string' ? line.split(delim) : line.split(delim);
+    let node = root;
+    for (const raw of parts) {
+      const name = raw.trim();
+      if (!name) break;
+      if (!node.children.has(name)) node.children.set(name, { name, children: new Map() });
+      node = node.children.get(name);
+    }
+  }
+
+  const out = [];
+  function walk(node, depth) {
+    for (const child of node.children.values()) {
+      const level = depth + 1;
+      const hashes = '#'.repeat(Math.min(level, 6));
+      out.push(`${hashes} ${child.name}`);
+      if (child.children.size) walk(child, depth + 1);
+    }
+  }
+  walk(root, 0);
+  return out.join('\n');
+}
+
+// use requestAnimationFrame-friendly polling instead of busy-wait
+function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
+async function waitForGroups(svg, firstNames, timeout = 3000) {
+  const start = Date.now();
+  while (Date.now() - start < timeout) {
+    const groups = Array.from(svg.querySelectorAll('g'));
+    const nameToGroup = new Map();
+    let foundRoot = false;
+    for (const g of groups) {
+      const textEl = g.querySelector('text');
+      if (!textEl) continue;
+      const txt = textEl.textContent.trim();
+      if (!txt) continue;
+      if (firstNames.includes(txt) && !nameToGroup.has(txt)) nameToGroup.set(txt, g);
+    }
+    if (nameToGroup.size >= firstNames.length) return nameToGroup;
+    await sleep(80);
+  }
+  // final attempt
+  const groups = Array.from(svg.querySelectorAll('g'));
+  const nameToGroup = new Map();
+  for (const g of groups) {
+    const textEl = g.querySelector('text');
+    if (!textEl) continue;
+    const txt = textEl.textContent.trim();
+    if (!txt) continue;
+    if (firstNames.includes(txt) && !nameToGroup.has(txt)) nameToGroup.set(txt, g);
+  }
+  return nameToGroup;
+}
+
+async function balanceFirstLevelNodes(rootName, firstNames) {
+  try {
+    const svg = document.getElementById('mindmap');
+    if (!svg) return;
+    if (!Array.isArray(firstNames) || firstNames.length === 0) return;
+
+    const nameToGroup = await waitForGroups(svg, firstNames, 3000);
+    const groupsArr = firstNames.map(n => nameToGroup.get(n)).filter(Boolean);
+    if (!groupsArr.length) return;
+
+    // compute root position (approx center of svg)
+    const rootPos = { x: svg.clientWidth / 2, y: svg.clientHeight / 2 };
+
+    const half = Math.ceil(groupsArr.length / 2);
+    const left = groupsArr.slice(0, half);
+    const right = groupsArr.slice(half);
+    const spacing = Math.max(48, Math.round(svg.clientHeight / Math.max(6, groupsArr.length)));
+    const leftStartY = rootPos.y - ((left.length - 1) * spacing) / 2;
+    const rightStartY = rootPos.y - ((right.length - 1) * spacing) / 2;
+    const offsetX = Math.max(160, svg.clientWidth * 0.22);
+
+    // hide original paths conservatively
+    svg.querySelectorAll('path').forEach(p => p.style.display = 'none');
+
+    let customLinksGroup = svg.querySelector('#custom-links');
+    if (!customLinksGroup) {
+      customLinksGroup = document.createElementNS('http://www.w3.org/2000/svg', 'g');
+      customLinksGroup.setAttribute('id', 'custom-links');
+      svg.appendChild(customLinksGroup);
+    } else {
+      while (customLinksGroup.firstChild) customLinksGroup.removeChild(customLinksGroup.firstChild);
+    }
+
+    left.forEach((g, i) => {
+      const newX = rootPos.x - offsetX;
+      const newY = leftStartY + i * spacing;
+      g.setAttribute('transform', `translate(${newX},${newY})`);
+      const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+      const sx = rootPos.x, sy = rootPos.y; const tx = newX, ty = newY; const mx = (sx + tx) / 2;
+      path.setAttribute('d', `M ${sx} ${sy} C ${mx} ${sy} ${mx} ${ty} ${tx} ${ty}`);
+      path.setAttribute('stroke', '#555'); path.setAttribute('fill', 'none'); path.setAttribute('stroke-width', '1.5');
+      customLinksGroup.appendChild(path);
+    });
+
+    right.forEach((g, i) => {
+      const newX = rootPos.x + offsetX;
+      const newY = rightStartY + i * spacing;
+      g.setAttribute('transform', `translate(${newX},${newY})`);
+      const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+      const sx = rootPos.x, sy = rootPos.y; const tx = newX, ty = newY; const mx = (sx + tx) / 2;
+      path.setAttribute('d', `M ${sx} ${sy} C ${mx} ${sy} ${mx} ${ty} ${tx} ${ty}`);
+      path.setAttribute('stroke', '#555'); path.setAttribute('fill', 'none'); path.setAttribute('stroke-width', '1.5');
+      customLinksGroup.appendChild(path);
+    });
+
+  } catch (e) { console.error('balanceFirstLevelNodes error', e); }
+}
+
+// exportSvg: simplified and faster (no stylesheet inlining)
+function exportSvg() {
+  try {
+    const svg = document.getElementById('mindmap'); if (!svg) return alert('未找到 SVG');
+    let bbox; try { bbox = svg.getBBox(); if (!bbox || (bbox.width===0 && bbox.height===0)) throw 0; } catch(e) { bbox = svg.getBoundingClientRect(); bbox = { x:0,y:0,width:bbox.width,height:bbox.height }; }
+    const pad = 20; const vbX = bbox.x - pad; const vbY = bbox.y - pad; const vbW = Math.max(1,bbox.width+pad*2); const vbH = Math.max(1,bbox.height+pad*2);
+    const clone = svg.cloneNode(true); clone.setAttribute('xmlns','http://www.w3.org/2000/svg'); clone.setAttribute('viewBox', `${vbX} ${vbY} ${vbW} ${vbH}`); clone.setAttribute('width', Math.round(vbW)); clone.setAttribute('height', Math.round(vbH));
+    const src = new XMLSerializer().serializeToString(clone);
+    const blob = new Blob([src], { type: 'image/svg+xml;charset=utf-8' }); const url = URL.createObjectURL(blob);
+    const a = document.createElement('a'); a.href = url; a.download = 'mindmap.svg'; document.body.appendChild(a); a.click(); a.remove(); URL.revokeObjectURL(url);
+  } catch (e) { console.error(e); alert('导出 SVG 失败'); }
+}
+
+// exportPng: simplified, uses cloned svg and canvas; no stylesheet inlining to speed up
+function exportPng(dpi = 600, background = 'white') {
+  try {
+    const svg = document.getElementById('mindmap'); if (!svg) return alert('未找到 SVG');
+    let bbox; try { bbox = svg.getBBox(); if (!bbox || (bbox.width===0 && bbox.height===0)) throw 0; } catch(e) { const r = svg.getBoundingClientRect(); bbox = { x:0,y:0,width:r.width,height:r.height }; }
+    const pad = 20; const vbX = bbox.x - pad; const vbY = bbox.y - pad; const vbW = Math.max(1,bbox.width+pad*2); const vbH = Math.max(1,bbox.height+pad*2);
+    const clone = svg.cloneNode(true); clone.setAttribute('xmlns','http://www.w3.org/2000/svg'); clone.setAttribute('viewBox', `${vbX} ${vbY} ${vbW} ${vbH}`); clone.setAttribute('width', vbW); clone.setAttribute('height', vbH);
+    if (background === 'white') {
+      const rect = document.createElementNS('http://www.w3.org/2000/svg','rect'); rect.setAttribute('x', vbX); rect.setAttribute('y', vbY); rect.setAttribute('width', vbW); rect.setAttribute('height', vbH); rect.setAttribute('fill', '#fff'); clone.insertBefore(rect, clone.firstChild);
+    }
+    const svgText = new XMLSerializer().serializeToString(clone);
+    const svgUrl = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svgText);
+    const scale = dpi / 96; const canvasW = Math.ceil(vbW * scale); const canvasH = Math.ceil(vbH * scale);
+    const img = new Image(); img.onload = () => {
+      try {
+        const canvas = document.createElement('canvas'); canvas.width = canvasW; canvas.height = canvasH; const ctx = canvas.getContext('2d');
+        if (background === 'white') { ctx.fillStyle = '#fff'; ctx.fillRect(0,0,canvas.width,canvas.height); } else ctx.clearRect(0,0,canvas.width,canvas.height);
+        ctx.imageSmoothingEnabled = true; ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        canvas.toBlob((blob) => { const suffix = background === 'white' ? 'white' : 'transparent'; const filename = `mindmap_${dpi}dpi_${suffix}.png`; const url = URL.createObjectURL(blob); const a = document.createElement('a'); a.href = url; a.download = filename; document.body.appendChild(a); a.click(); a.remove(); URL.revokeObjectURL(url); }, 'image/png');
+      } catch (err) { alert('生成 PNG 失败：' + err.message); }
+    };
+    img.onerror = () => alert('加载 SVG 图像失败，无法导出 PNG'); img.src = svgUrl;
+  } catch (err) { console.error(err); alert('导出 PNG 失败：' + (err && err.message)); }
+}
+
+// 判断输入是否为 Markdown（简单启发式）
+function isMarkdownInput(text) {
+  if (!text) return false;
+  const lines = text.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+  if (!lines.length) return false;
+  // if any line starts with heading or list marker or code fence or blockquote -> markdown
+  const mdPatterns = [/^#{1,6}\s+/, /^[-*+]\s+/, /^>\s+/, /^```/, /^\d+\.\s+/];
+  if (lines.some(l => mdPatterns.some(r => r.test(l)))) return true;
+  // if contains markdown link or emphasis markers
+  if (/\[.*\]\(.*\)/.test(text) || /\*\*.+\*\*/.test(text) || /__.+__/.test(text)) return true;
+  return false;
+}
+
+// 返回应渲染的 Markdown 文本：如果输入已经是 Markdown 则直接返回，否则转换表格为 Markdown
+function getMarkdownFromInput() {
+  const txt = document.getElementById('tableInput').value || '';
+  if (isMarkdownInput(txt)) {
+    return txt;
+  }
+  return convertTableToMarkdown(txt);
+}
+
+// 修改 exportMarkdown 使用检测后的 Markdown
+function exportMarkdown() {
+  try {
+    const md = getMarkdownFromInput();
+    if (!md) return alert('没有可导出的 Markdown 内容');
+
+    const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'mindmap.md';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(md).catch(() => {});
+    }
+    alert('已导出 Markdown（并尝试复制到剪贴板）');
+  } catch (e) {
+    console.error(e);
+    alert('导出 Markdown 失败');
+  }
+}
+
+async function renderFromTable() {
+  if (renderLock) return; // prevent re-entrant
+  renderLock = true;
+  try {
+    const md = getMarkdownFromInput();
+    if (!md) { alert('未检测到有效数据'); renderLock = false; return; }
+    const transformer = new markmap.Transformer(); const { root } = transformer.transform(md);
+    const svg = document.getElementById('mindmap'); svg.innerHTML = '';
+    markmap.Markmap.create(svg, null, root);
+
+    // parse md for rootName and first-level headings
+    const lines = md.split(/\r?\n/).map(l=>l.trim()).filter(Boolean);
+    const rootLine = lines.find(l => /^#\s+/.test(l)) || null;
+    const rootName = rootLine ? rootLine.replace(/^#\s+/, '') : null;
+    const firstNames = lines.filter(l => /^##\s+/.test(l)).map(l => l.replace(/^##\s+/, ''));
+
+    // schedule balancing once after layout
+    setTimeout(() => balanceFirstLevelNodes(rootName, firstNames), 360);
+  } catch (e) { console.error(e); }
+  renderLock = false;
+}
+
+// wait for markmap lib availability
+function waitForMarkmap(timeout = 3000) {
+  const interval = 80;
+  const start = Date.now();
+  return new Promise((resolve, reject) => {
+    (function check() {
+      if (window.markmap && window.markmap.Transformer && window.markmap.Markmap) return resolve(true);
+      if (Date.now() - start > timeout) return resolve(false);
+      setTimeout(check, interval);
+    })();
+  });
+}
+
+// UI language strings (affect UI labels only; do not touch input content)
+const UI_STRINGS = {
+  CN: {
+    mainTitle: '表格文本-思维导图生成器',
+    inputTitle: '表格或Markdown文本输入',
+    generateBtn: '生成并预览',
+    clearBtn: '清除输入',
+    exportToggleBtn: '导出 ▾',
+    exportBtn: '导出 SVG',
+    exportPngBtn: '导出 PNG (600dpi)',
+    exportMdBtn: '导出 Markdown',
+    previewTitle: '思维导图预览',
+    pngBgLabel: '背景色',
+    pngBgWhiteLabel: '白色',
+    pngBgTransparentLabel: '透明'
+  },
+  EN: {
+    mainTitle: 'Table Text - Mindmap Generator',
+    inputTitle: 'Input: Table or Markdown Text',
+    generateBtn: 'Generate and Preview',
+    clearBtn: 'Clear Inputs',
+    exportToggleBtn: 'Export ▾',
+    exportBtn: 'Export SVG',
+    exportPngBtn: 'Export PNG (600dpi)',
+    exportMdBtn: 'Export Markdown',
+    previewTitle: 'Mindmap Preview',
+    pngBgLabel: 'Background',
+    pngBgWhiteLabel: 'White',
+    pngBgTransparentLabel: 'Transparent'
+  }
+};
+
+// applyLanguage and initLanguage: single-toggle button version
+function applyLanguage(lang) {
+  const s = UI_STRINGS[lang] || UI_STRINGS.CN;
+  try {
+    const set = (id, txt) => { const el = document.getElementById(id); if (el) el.textContent = txt; };
+    set('mainTitle', s.mainTitle);
+    set('inputTitle', s.inputTitle);
+    set('generateBtn', s.generateBtn);
+    set('clearBtn', s.clearBtn);
+    set('exportToggleBtn', s.exportToggleBtn);
+    set('exportBtn', s.exportBtn);
+    set('exportPngBtn', s.exportPngBtn);
+    set('exportMdBtn', s.exportMdBtn);
+    set('previewTitle', s.previewTitle);
+    set('pngBgLabel', s.pngBgLabel);
+    set('pngBgWhiteLabel', s.pngBgWhiteLabel);
+    set('pngBgTransparentLabel', s.pngBgTransparentLabel);
+
+    // update toggle button label and pressed state
+    const toggle = document.getElementById('langToggleBtn');
+    if (toggle) {
+      toggle.textContent = (lang === 'CN') ? 'CN' : 'EN';
+      toggle.setAttribute('aria-pressed', String(lang === 'EN'));
+    }
+
+    localStorage.setItem('uiLang', lang);
+  } catch (e) { console.error('applyLanguage error', e); }
+}
+
+function initLanguage() {
+  const saved = localStorage.getItem('uiLang') || 'CN'; // default to CN on cold start
+  const toggle = document.getElementById('langToggleBtn');
+  if (toggle) {
+    toggle.addEventListener('click', () => {
+      try {
+        const current = localStorage.getItem('uiLang') || 'CN';
+        const next = (current === 'CN') ? 'EN' : 'CN';
+        applyLanguage(next);
+      } catch (e) { console.error(e); }
+    });
+  }
+  applyLanguage(saved);
+}
+
+// call initLanguage on window load (separate listener so it runs as soon as DOM is ready)
+window.addEventListener('load', () => { try { initLanguage(); } catch(e){ console.error(e); } });
+
+// bindings (use window.load to ensure external scripts/styles fully loaded)
+window.addEventListener('load', async () => {
+  document.getElementById('generateBtn').addEventListener('click', () => scheduleRender());
+  document.getElementById('clearBtn').addEventListener('click', () => { document.getElementById('tableInput').value = ''; document.getElementById('mindmap').innerHTML = ''; });
+  // export panel toggle
+  document.getElementById('exportToggleBtn').addEventListener('click', () => {
+    const panel = document.getElementById('exportPanel'); const expanded = panel.style.display !== 'none';
+    panel.style.display = expanded ? 'none' : 'block'; document.getElementById('exportToggleBtn').setAttribute('aria-expanded', String(!expanded));
+  });
+  document.getElementById('exportBtn').addEventListener('click', exportSvg);
+  document.getElementById('exportMdBtn').addEventListener('click', exportMarkdown);
+  document.getElementById('exportPngBtn').addEventListener('click', () => { const bg = document.querySelector('input[name="pngBg"]:checked').value; exportPng(600, bg); });
+
+  document.getElementById('tableInput').addEventListener('keydown', (e) => { if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') scheduleRender(); });
+
+  // Ensure markmap is available before first render
+  const ok = await waitForMarkmap(5000);
+  if (!ok) {
+    console.error('markmap libraries did not load in time');
+    // still attempt initial render but show a user-friendly message
+    try { scheduleRender(); } catch (e) { console.error(e); alert('初始化失败：markmap 未加载'); }
+    return;
+  }
+
+  // initial render
+  scheduleRender();
+});
+</script>
+
+</body>
+</html>
